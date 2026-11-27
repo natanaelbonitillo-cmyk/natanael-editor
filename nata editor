@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NATANAEL XZ - editor de video automático y gratis.
+
+Hace, con un solo clic:
+  - Cortes automáticos de silencios (jump cuts)
+  - Subtítulos animados palabra por palabra (varios estilos)
+  - Seguimiento a la cara + recorte vertical 9:16
+  - Zoom "punch-in" en los cortes (motion graphics)
+  - Título animado y barra con tu nombre (lower third)
+  - Efectos de sonido automáticos (whoosh, pop, ding)
+  - Música de fondo que baja sola cuando hablas
+  - Mejora de calidad (quitar ruido, nitidez, color, voz limpia)
+  - Exporta MP4 + SRT + ASS + EDL (para Premiere / DaVinci / CapCut)
+"""
+import os
+import re
+import sys
+import json
+import wave
+import shutil
+import threading
+import queue
+import subprocess
+from pathlib import Path
+
+APP_NAME = "Natanael XZ"
+VERSION = "1.0"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SR = 44100  # frecuencia de los efectos de sonido
+
+# --------------------------------------------------------------------------
+#  Utilidades generales
+# --------------------------------------------------------------------------
+
+
+def run(cmd, cwd=None):
+    return subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+    )
+
+
+def ffmpeg_ok():
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def probe(path):
+    p = run(["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,width,height,r_frame_rate:format=duration",
+             "-of", "json", str(path)])
+    d = json.loads(p.stdout)
+    v = next(s for s in d["streams"] if s.get("codec_type") == "video")
+    has_audio = any(s.get("codec_type") == "audio" for s in d["streams"])
+    n, dn = v["r_frame_rate"].split("/")
+    fps = float(n) / float(dn) if float(dn) else 30.0
+    return int(v["width"]), int(v["height"]), fps, float(d["format"]["duration"]), has_audio
+
+
+def ff(cmd, log, cwd=None, what="FFmpeg"):
+    p = run(cmd, cwd=cwd)
+    if p.returncode != 0:
+        tail = "\n".join(p.stderr.strip().splitlines()[-8:])
+        raise RuntimeError(f"{what} falló:\n{tail}")
+    return p
+
+
+# --------------------------------------------------------------------------
+#  1) Cortes de silencio
+# --------------------------------------------------------------------------
+
+
+def detect_keep_segments(src, duration, noise_db=-32, min_sil=0.45, pad=0.08):
+    p = run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-vn",
+             "-af", f"silencedetect=noise={noise_db}dB:d={min_sil}",
+             "-f", "null", "-"])
+    starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", p.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", p.stderr)]
+    keep, cur = [], 0.0
+    for i, s in enumerate(starts):
+        e = ends[i] if i < len(ends) else duration
+        a, b = cur, min(max(s, 0) + pad, duration)
+        if b - a > 0.25:
+            keep.append([a, b])
+        cur = max(e - pad, 0)
+    if duration - cur > 0.25:
+        keep.append([cur, duration])
+    if not keep:
+        keep = [[0.0, duration]]
+    merged = [keep[0]]
+    for a, b in keep[1:]:
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+def cut_video(src, keep, out, work, has_audio, log):
+    lines = []
+    n = len(keep)
+    for i, (a, b) in enumerate(keep):
+        lines.append(f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[v{i}];")
+        if has_audio:
+            lines.append(f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[a{i}];")
+    if has_audio:
+        ins = "".join(f"[v{i}][a{i}]" for i in range(n))
+        lines.append(f"{ins}concat=n={n}:v=1:a=1[v][a]")
+    else:
+        ins = "".join(f"[v{i}]" for i in range(n))
+        lines.append(f"{ins}concat=n={n}:v=1:a=0[v]")
+    script = Path(work) / "cut_filter.txt"
+    script.write_text("\n".join(lines), encoding="utf-8")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(src),
+           "-filter_complex_script", str(script), "-map", "[v]"]
+    if has_audio:
+        cmd += ["-map", "[a]"]
+    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17"]
+    if has_audio:
+        cmd += ["-c:a", "aac", "-b:a", "192k"]
+    cmd += [str(out)]
+    ff(cmd, log, what="Cortar silencios")
+
+
+# --------------------------------------------------------------------------
+#  2) Transcripción (Whisper, gratis y local)
+# --------------------------------------------------------------------------
+
+
+def transcribe(video, model_name, language, log):
+    from faster_whisper import WhisperModel
+    log(f"Cargando Whisper ({model_name})... la primera vez descarga el modelo.")
+    model = WhisperModel(model_name, device="auto", compute_type="auto")
+    segs, _info = model.transcribe(
+        str(video), language=None if language == "auto" else language,
+        word_timestamps=True, vad_filter=True)
+    words = []
+    for s in segs:
+        for w in (s.words or []):
+            t = w.word.strip()
+            if t:
+                words.append({"s": float(w.start), "e": float(w.end), "t": t})
+    return words
+
+
+def make_chunks(words, max_words=3, max_chars=20, gap=0.6):
+    chunks, cur = [], []
+    for w in words:
+        if cur and (
+            len(cur) >= max_words
+            or sum(len(x["t"]) + 1 for x in cur) + len(w["t"]) > max_chars
+            or w["s"] - cur[-1]["e"] > gap
+            or re.search(r"[.!?,;:]$", cur[-1]["t"])
+        ):
+            chunks.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+# --------------------------------------------------------------------------
+#  3) Subtítulos animados (formato ASS) + SRT
+# --------------------------------------------------------------------------
+
+STYLES = {
+    "Viral amarillo": dict(font="Impact", size=0.085, fill="FFFFFF", hi="FFD400",
+                           outline="000000", ow=0.009, upper=True, pop=True, box=False),
+    "Neón": dict(font="Arial Black", size=0.07, fill="FFFFFF", hi="00F5FF",
+                 outline="8A2BE2", ow=0.009, upper=True, pop=True, box=False),
+    "Gamer verde": dict(font="Impact", size=0.085, fill="FFFFFF", hi="39FF14",
+                        outline="000000", ow=0.010, upper=True, pop=True, box=False),
+    "Fuego": dict(font="Impact", size=0.085, fill="FFFFFF", hi="FF6A00",
+                  outline="3A0000", ow=0.010, upper=True, pop=True, box=False),
+    "Caja negra": dict(font="Arial Black", size=0.06, fill="FFFFFF", hi="FFE600",
+                       outline="000000", ow=0.014, upper=False, pop=True, box=True),
+    "Minimalista": dict(font="Segoe UI", size=0.055, fill="FFFFFF", hi="FFFFFF",
+                        outline="000000", ow=0.004, upper=False, pop=False, box=False),
+    "Sin subtítulos": None,
+}
+
+
+def _sc(hexrgb):  # color para la definición de estilo: &H00BBGGRR
+    return f"&H00{hexrgb[4:6]}{hexrgb[2:4]}{hexrgb[0:2]}"
+
+
+def _tc(hexrgb):  # color para etiquetas dentro del texto: &HBBGGRR&
+    return f"&H{hexrgb[4:6]}{hexrgb[2:4]}{hexrgb[0:2]}&"
+
+
+def ass_time(t):
+    cs = int(round(max(t, 0) * 100))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def _esc(t):
+    return t.replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def build_ass(words, W, H, style_name, vertical, total, title=None, lower=None):
+    st = STYLES.get(style_name)
+    base = min(W, H)
+    fill = (st or STYLES["Viral amarillo"])["fill"]
+    s = st or STYLES["Viral amarillo"]
+    size = int(base * s["size"])
+    ow = max(2, int(base * s["ow"]))
+    mv = int(H * 0.30) if vertical else int(H * 0.08)
+    border = 3 if s["box"] else 1
+    out_col = "000000" if s["box"] else s["outline"]
+
+    head = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}",
+        "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,"
+        "Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding",
+        f"Style: Sub,{s['font']},{size},{_sc(s['fill'])},{_sc(s['fill'])},{_sc(out_col)},{_sc(out_col)},"
+        f"-1,0,0,0,100,100,0,0,{border},{ow},0,2,40,40,{mv},1",
+        f"Style: Title,Impact,{int(base * 0.11)},{_sc('FFFFFF')},{_sc('FFFFFF')},{_sc('FFD400')},{_sc('000000')},"
+        f"-1,0,0,0,100,100,2,0,1,{max(3, int(base * 0.010))},3,8,40,40,{int(H * 0.10)},1",
+        f"Style: Lower,Arial Black,{int(base * 0.045)},{_sc('000000')},{_sc('000000')},{_sc('FFD400')},{_sc('FFD400')},"
+        f"-1,0,0,0,100,100,0,0,3,{int(base * 0.016)},0,1,40,40,40,1",
+        "", "[Events]",
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
+    ]
+
+    ev = []
+    if title:
+        end = min(2.8, max(1.2, total * 0.3))
+        ev.append(f"Dialogue: 2,{ass_time(0.2)},{ass_time(end)},Title,,0,0,0,,"
+                  f"{{\\fad(250,300)\\fscx0\\fscy0\\t(0,350,\\fscx100\\fscy100)}}{_esc(title.upper())}")
+    if lower:
+        t0 = min(3.0, max(0.5, total * 0.25))
+        t1 = min(t0 + 3.5, total)
+        if t1 - t0 > 0.8:
+            x2 = int(W * 0.06)
+            y = int(H * (0.66 if vertical else 0.88))
+            ev.append(f"Dialogue: 2,{ass_time(t0)},{ass_time(t1)},Lower,,0,0,0,,"
+                      f"{{\\move({-int(W * 0.6)},{y},{x2},{y},0,350)\\fad(0,250)}} {_esc(lower)} ")
+
+    if st is not None:
+        hi = _tc(s["hi"])
+        fl = _tc(s["fill"])
+        mc, mch = (18, 3) if vertical else (30, 4)
+        for ch in make_chunks(words, max_words=mch, max_chars=mc):
+            for i, w in enumerate(ch):
+                a = w["s"]
+                b = ch[i + 1]["s"] if i + 1 < len(ch) else max(w["e"], w["s"] + 0.25)
+                b = max(b, a + 0.08)
+                parts = []
+                for j, x in enumerate(ch):
+                    t = _esc(x["t"].upper() if s["upper"] else x["t"])
+                    parts.append(f"{{\\c{hi}}}{t}{{\\c{fl}}}" if j == i else t)
+                text = " ".join(parts)
+                if s["pop"] and i == 0:
+                    text = "{\\fscx82\\fscy82\\t(0,100,\\fscx100\\fscy100)}" + text
+                ev.append(f"Dialogue: 1,{ass_time(a)},{ass_time(b)},Sub,,0,0,0,,{text}")
+    return "\n".join(head + ev) + "\n"
+
+
+def srt_time(t):
+    ms = int(round(max(t, 0) * 1000))
+    h, rem = divmod(ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(words):
+    out = []
+    for i, ch in enumerate(make_chunks(words, max_words=8, max_chars=42, gap=0.8), 1):
+        out.append(f"{i}\n{srt_time(ch[0]['s'])} --> {srt_time(ch[-1]['e'])}\n"
+                   f"{' '.join(x['t'] for x in ch)}\n")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+#  4) Efectos de sonido (se crean solos; puedes cambiarlos por los tuyos .wav)
+# --------------------------------------------------------------------------
+
+
+def _np():
+    import numpy as np
+    return np
+
+
+def _write_wav(path, arr):
+    np = _np()
+    data = (np.clip(arr, -1, 1) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(data.tobytes())
+
+
+def _norm(x, peak=0.8):
+    np = _np()
+    m = float(np.max(np.abs(x))) or 1.0
+    return x / m * peak
+
+
+def synth_whoosh():
+    np = _np()
+    n = int(SR * 0.5)
+    t = np.linspace(0, 1, n)
+    noise = np.random.default_rng(1).standard_normal(n)
+    smooth = np.convolve(noise, np.ones(40) / 40, mode="same")
+    env = np.sin(np.pi * t) ** 2
+    return _norm((smooth * (1 - t) + noise * 0.3 * t) * env)
+
+
+def synth_pop():
+    np = _np()
+    n = int(SR * 0.14)
+    t = np.arange(n) / SR
+    f = 700 * np.exp(-t * 28) + 180
+    return _norm(np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 32))
+
+
+def synth_ding():
+    np = _np()
+    n = int(SR * 0.7)
+    t = np.arange(n) / SR
+    s = np.sin(2 * np.pi * 1318 * t) * np.exp(-t * 6) + 0.5 * np.sin(2 * np.pi * 1976 * t) * np.exp(-t * 8)
+    return _norm(s)
+
+
+def ensure_sfx(folder):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, fn in (("whoosh", synth_whoosh), ("pop", synth_pop), ("ding", synth_ding)):
+        p = folder / f"{name}.wav"
+        if not p.exists():
+            _write_wav(p, fn())
+
+
+def load_wav(path):
+    np = _np()
+    with wave.open(str(path), "rb") as w:
+        ch, sw, fr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        raw = w.readframes(n)
+    if sw != 2:
+        raise ValueError(f"{path}: usa WAV de 16 bits")
+    x = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+    if ch > 1:
+        x = x.reshape(-1, ch).mean(axis=1)
+    if fr != SR:
+        idx = np.linspace(0, len(x) - 1, int(len(x) * SR / fr))
+        x = np.interp(idx, np.arange(len(x)), x).astype("float32")
+    return x
+
+
+def build_sfx_track(events, total, sfx_dir, out_path):
+    np = _np()
+    n = int((total + 1.5) * SR)
+    track = np.zeros(n, dtype="float32")
+    cache = {}
+    for t, name, gain in events:
+        if name not in cache:
+            cache[name] = load_wav(Path(sfx_dir) / f"{name}.wav")
+        s = cache[name] * gain
+        i = int(max(t, 0) * SR)
+        j = min(n, i + len(s))
+        if j > i:
+            track[i:j] += s[: j - i]
+    _write_wav(out_path, track)
+
+
+# --------------------------------------------------------------------------
+#  5) Seguimiento a la cara + zoom (motion)
+# --------------------------------------------------------------------------
+
+
+def zoom_at(t, events, ramp=0.18):
+    z = 1.0
+    for a, b, lvl in events:
+        if a - 1e-6 <= t <= b + 1e-6:
+            k = min(1.0, (t - a) / ramp, (b - t) / ramp)
+            k = max(0.0, k)
+            k = k * k * (3 - 2 * k)  # suavizado
+            z = max(z, 1.0 + (lvl - 1.0) * k)
+    return z
+
+
+def render_frames(src, out_silent, W_out, H_out, track_face, zoom_events, progress):
+    import cv2
+    cap = cv2.VideoCapture(str(src))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    sw, sh = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    aspect = W_out / H_out
+    if sw / sh > aspect:
+        bh, bw = sh, sh * aspect
+    else:
+        bw, bh = sw, sw / aspect
+    cascade = None
+    if track_face:
+        try:
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            if cascade.empty():
+                cascade = None
+        except Exception:
+            cascade = None
+        if cascade is None:
+            print("Aviso: no se pudo cargar el detector de caras; se sigue sin seguimiento.")
+            track_face = False
+    writer = cv2.VideoWriter(str(out_silent), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W_out, H_out))
+    cx = tx = sw / 2.0
+    cy = ty = sh / 2.0
+    idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        t = idx / fps
+        if track_face and idx % 4 == 0:
+            small = cv2.resize(frame, None, fx=0.5, fy=0.5)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            faces = cascade.detectMultiScale(gray, 1.15, 5, minSize=(40, 40))
+            if len(faces):
+                x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+                nx, ny = (x + w / 2) * 2, (y + h / 2) * 2
+                if abs(nx - tx) > sw * 0.03 or abs(ny - ty) > sh * 0.03:  # zona muerta anti-temblor
+                    tx, ty = nx, ny
+        cx += (tx - cx) * 0.08
+        cy += (ty - cy) * 0.08
+        z = zoom_at(t, zoom_events)
+        ww, hh = bw / z, bh / z
+        x0 = min(max(cx - ww / 2, 0), sw - ww)
+        y0 = min(max(cy - hh * 0.40, 0), sh - hh) if (track_face and z > 1.001) else (sh - hh) / 2
+        crop = frame[int(y0): int(y0 + hh), int(x0): int(x0 + ww)]
+        interp = cv2.INTER_AREA if crop.shape[1] > W_out else cv2.INTER_CUBIC
+        writer.write(cv2.resize(crop, (W_out, H_out), interpolation=interp))
+        idx += 1
+        if idx % 30 == 0:
+            progress(idx / total)
+    cap.release()
+    writer.release()
+
+
+# --------------------------------------------------------------------------
+#  6) EDL para Premiere / DaVinci / CapCut
+# --------------------------------------------------------------------------
+
+
+def _tcode(sec, fps, offset=0.0):
+    fr = int(round((sec + offset) * fps))
+    f = int(round(fps))
+    return f"{fr // (f * 3600):02d}:{fr // (f * 60) % 60:02d}:{fr // f % 60:02d}:{fr % f:02d}"
+
+
+def build_edl(title, src_name, keep, fps):
+    lines = [f"TITLE: {title}", "FCM: NON-DROP FRAME", ""]
+    rec = 0.0
+    for i, (a, b) in enumerate(keep, 1):
+        d = b - a
+        lines.append(f"{i:03d}  AX       AA/V  C        {_tcode(a, fps)} {_tcode(b, fps)} "
+                     f"{_tcode(rec, fps, 3600)} {_tcode(rec + d, fps, 3600)}")
+        lines.append(f"* FROM CLIP NAME: {src_name}")
+        lines.append("")
+        rec += d
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+#  7) Render final
+# --------------------------------------------------------------------------
+
+
+def final_render(video_in, audio_in, subs_name, sfx_track, music, enhance, out, work, log):
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(video_in), "-i", str(audio_in)]
+    nxt = 2
+    sfx_idx = music_idx = None
+    if sfx_track:
+        cmd += ["-i", str(sfx_track)]
+        sfx_idx, nxt = nxt, nxt + 1
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", str(music)]
+        music_idx = nxt
+
+    vf = []
+    if enhance:
+        vf += ["hqdn3d=1.5:1.5:6:6", "unsharp=5:5:0.7:5:5:0.0", "eq=contrast=1.05:saturation=1.12"]
+    vf.append(f"ass={subs_name}")
+
+    a = []
+    voice = "highpass=f=70,afftdn=nf=-28,loudnorm=I=-16:TP=-1.5:LRA=11" if enhance else "anull"
+    a.append(f"[1:a]{voice}[v]")
+    mix = []
+    if music:
+        a.append("[v]asplit=2[vm][vs]")
+        a.append(f"[{music_idx}:a]volume=0.30[mus]")
+        a.append("[mus][vs]sidechaincompress=threshold=0.04:ratio=10:attack=20:release=500[duck]")
+        mix.append("[vm]")
+        mix.append("[duck]")
+    else:
+        mix.append("[v]")
+    if sfx_track:
+        a.append(f"[{sfx_idx}:a]volume=0.7[sfx]")
+        mix.append("[sfx]")
+    n = len(mix)
+    if n == 1:
+        a.append(f"{mix[0]}alimiter=limit=0.95[aout]")
+    else:
+        a.append(f"{''.join(mix)}amix=inputs={n}:duration=first:dropout_transition=0,volume={n},alimiter=limit=0.95[aout]")
+
+    cmd += ["-filter_complex", ";".join(a), "-vf", ",".join(vf),
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+    ff(cmd, log, cwd=work, what="Render final")
+
+
+# --------------------------------------------------------------------------
+#  Proceso completo
+# --------------------------------------------------------------------------
+
+
+def process(cfg, log, progress):
+    if not ffmpeg_ok():
+        raise RuntimeError("No encuentro FFmpeg. Ejecuta instalar.bat o instala FFmpeg y reinicia.")
+    src = Path(cfg["src"]).resolve()
+    outdir = Path(cfg["outdir"]).resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    work = outdir / f"{src.stem}_xz_tmp"
+    work.mkdir(exist_ok=True)
+    stem = src.stem
+
+    sw, sh, fps, dur, has_audio = probe(src)
+    if not has_audio:
+        raise RuntimeError("El video no tiene audio; hace falta para subtítulos y cortes.")
+    log(f"Video: {sw}x{sh}, {fps:.2f} fps, {dur:.1f} s")
+
+    # 1) cortes
+    keep = [(0.0, dur)]
+    cut_path = src
+    if cfg["cut"]:
+        progress(0.03, "Detectando silencios")
+        log("Buscando silencios...")
+        keep = detect_keep_segments(src, dur)
+        removed = dur - sum(b - a for a, b in keep)
+        log(f"{len(keep)} partes, se quitan {removed:.1f} s de silencio")
+        if len(keep) > 1:
+            cut_path = work / "paso1_cortado.mp4"
+            log("Cortando...")
+            cut_video(src, keep, cut_path, work, has_audio, log)
+    total = sum(b - a for a, b in keep)
+    cuts = len(keep) > 1
+
+    # 2) transcripción
+    words = cfg.get("_words")
+    if words is None:
+        if cfg["style"] != "Sin subtítulos" or cfg["sfx"]:
+            progress(0.15, "Transcribiendo")
+            words = transcribe(cut_path, cfg["model"], cfg["lang"], log)
+            log(f"{len(words)} palabras reconocidas")
+        else:
+            words = []
+
+    # 3) motion: zoom
+    vertical = cfg["orient"] == "vertical"
+    zoom_events = []
+    cut_times, acc = [], 0.0
+    for a, b in keep:
+        acc += b - a
+        cut_times.append(acc)
+    cut_times = cut_times[:-1]
+    if cfg["zoom"]:
+        if cuts:
+            acc = 0.0
+            for i, (a, b) in enumerate(keep):
+                d = b - a
+                if i % 2 == 1 and d > 0.5:
+                    zoom_events.append((acc, acc + d, 1.14))
+                acc += d
+        else:
+            last = -99
+            for k, w in enumerate(words):
+                if (k == 0 or re.search(r"[.!?]$", words[k - 1]["t"])) and w["s"] - last > 5:
+                    zoom_events.append((w["s"], w["s"] + 1.8, 1.12))
+                    last = w["s"]
+
+    # 4) cuadros (recorte vertical, cara, zoom)
+    need_frames = vertical or cfg["track"] or bool(zoom_events)
+    if need_frames:
+        W, H = (1080, 1920) if vertical else (1920, 1080)
+        silent = work / "paso2_cuadros.mp4"
+        log("Procesando cuadros (cara, recorte y zoom)... puede tardar.")
+        render_frames(cut_path, silent, W, H, cfg["track"], zoom_events,
+                      lambda p: progress(0.30 + 0.45 * p, "Procesando cuadros"))
+        video_in = silent
+    else:
+        W, H = sw, sh
+        video_in = cut_path
+
+    # 5) subtítulos / títulos
+    progress(0.78, "Creando subtítulos")
+    ass = build_ass(words, W, H, cfg["style"], vertical, total,
+                    title=cfg.get("title") or None, lower=cfg.get("lower") or None)
+    (work / "subs.ass").write_text(ass, encoding="utf-8")
+
+    # 6) efectos de sonido
+    sfx_track = None
+    if cfg["sfx"]:
+        sfx_dir = Path(__file__).resolve().parent / "sfx"
+        ensure_sfx(sfx_dir)
+        events = [(t - 0.12, "whoosh", 0.8) for t in cut_times]
+        events += [(a + 0.02, "pop", 0.7) for a, _b, _l in zoom_events]
+        if cfg.get("title"):
+            events.append((0.2, "ding", 0.6))
+        if cfg.get("lower"):
+            events.append((min(3.0, max(0.5, total * 0.25)), "whoosh", 0.5))
+        if events:
+            sfx_track = work / "sfx_track.wav"
+            build_sfx_track(events, total, sfx_dir, sfx_track)
+            log(f"{len(events)} efectos de sonido puestos")
+
+    # 7) render final
+    progress(0.82, "Render final")
+    log("Render final con subtítulos, sonido y calidad...")
+    out = outdir / f"{stem}_XZ.mp4"
+    music = cfg.get("music") or None
+    final_render(video_in, cut_path, "subs.ass", sfx_track, music, cfg["enhance"], out, work, log)
+
+    # 8) exportar archivos para otros programas
+    if words and cfg["style"] != "Sin subtítulos":
+        (outdir / f"{stem}_XZ.srt").write_text(build_srt(words), encoding="utf-8")
+    shutil.copy(work / "subs.ass", outdir / f"{stem}_XZ.ass")
+    if cuts:
+        (outdir / f"{stem}_XZ_cortes.edl").write_text(build_edl(stem, src.name, keep, fps), encoding="utf-8")
+    shutil.rmtree(work, ignore_errors=True)
+    progress(1.0, "Listo")
+    log(f"LISTO -> {out}")
+    return out
+
+
+# --------------------------------------------------------------------------
+#  Interfaz
+# --------------------------------------------------------------------------
+
+
+def launch_gui():
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    BG, FG, ACC = "#0f1117", "#e8eaf0", "#ffd400"
+
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title(f"{APP_NAME} {VERSION}")
+            self.geometry("780x820")
+            self.configure(bg=BG)
+            self.q = queue.Queue()
+            self._style()
+            self._build()
+            self.after(100, self._poll)
+
+        def _style(self):
+            s = ttk.Style(self)
+            s.theme_use("clam")
+            s.configure(".", background=BG, foreground=FG, fieldbackground="#1b1f2a")
+            s.configure("TLabel", background=BG, foreground=FG)
+            s.configure("TCheckbutton", background=BG, foreground=FG)
+            s.configure("TLabelframe", background=BG, foreground=ACC)
+            s.configure("TLabelframe.Label", background=BG, foreground=ACC, font=("Segoe UI", 10, "bold"))
+            s.configure("Go.TButton", background=ACC, foreground="#000", font=("Segoe UI", 13, "bold"), padding=10)
+            s.map("Go.TButton", background=[("active", "#ffe44d")])
+            s.configure("Horizontal.TProgressbar", background=ACC, troughcolor="#1b1f2a")
+
+        def _build(self):
+            pad = dict(padx=12, pady=5)
+            tk.Label(self, text="NATANAEL XZ", bg=BG, fg=ACC, font=("Impact", 28)).pack(pady=(12, 0))
+            tk.Label(self, text="Editor de video automático y gratis", bg=BG, fg=FG).pack()
+
+            f = ttk.LabelFrame(self, text=" 1. Tu video ")
+            f.pack(fill="x", **pad)
+            self.src = tk.StringVar()
+            self.outdir = tk.StringVar()
+            self.music = tk.StringVar()
+            ttk.Entry(f, textvariable=self.src).grid(row=0, column=0, sticky="we", padx=6, pady=4)
+            ttk.Button(f, text="Elegir video", command=self.pick_src).grid(row=0, column=1, padx=6)
+            ttk.Entry(f, textvariable=self.outdir).grid(row=1, column=0, sticky="we", padx=6, pady=4)
+            ttk.Button(f, text="Carpeta de salida", command=self.pick_out).grid(row=1, column=1, padx=6)
+            f.columnconfigure(0, weight=1)
+
+            f = ttk.LabelFrame(self, text=" 2. Formato y subtítulos ")
+            f.pack(fill="x", **pad)
+            self.orient = tk.StringVar(value="vertical")
+            ttk.Radiobutton(f, text="Vertical 9:16 (Shorts / TikTok / Reels)", variable=self.orient,
+                            value="vertical").grid(row=0, column=0, sticky="w", padx=6)
+            ttk.Radiobutton(f, text="Horizontal 16:9 (YouTube)", variable=self.orient,
+                            value="horizontal").grid(row=0, column=1, sticky="w", padx=6)
+            self.style_v = tk.StringVar(value="Viral amarillo")
+            ttk.Label(f, text="Estilo de subtítulos:").grid(row=1, column=0, sticky="w", padx=6, pady=4)
+            ttk.Combobox(f, textvariable=self.style_v, values=list(STYLES), state="readonly").grid(
+                row=1, column=1, sticky="we", padx=6)
+            self.lang = tk.StringVar(value="es")
+            ttk.Label(f, text="Idioma del video:").grid(row=2, column=0, sticky="w", padx=6)
+            ttk.Combobox(f, textvariable=self.lang, values=["auto", "es", "en", "pt", "fr", "it", "de"],
+                         state="readonly").grid(row=2, column=1, sticky="we", padx=6, pady=4)
+            self.model = tk.StringVar(value="small")
+            ttk.Label(f, text="Calidad del reconocimiento:").grid(row=3, column=0, sticky="w", padx=6)
+            ttk.Combobox(f, textvariable=self.model, values=["tiny", "base", "small", "medium"],
+                         state="readonly").grid(row=3, column=1, sticky="we", padx=6, pady=4)
+            f.columnconfigure(1, weight=1)
+
+            f = ttk.LabelFrame(self, text=" 3. Efectos automáticos ")
+            f.pack(fill="x", **pad)
+            self.cut = tk.BooleanVar(value=True)
+            self.track = tk.BooleanVar(value=True)
+            self.zoom = tk.BooleanVar(value=True)
+            self.sfx = tk.BooleanVar(value=True)
+            self.enh = tk.BooleanVar(value=True)
+            for i, (txt, var) in enumerate([
+                ("Cortar silencios (jump cuts)", self.cut),
+                ("Seguir mi cara", self.track),
+                ("Zoom animado en los cortes (motion)", self.zoom),
+                ("Efectos de sonido automáticos", self.sfx),
+                ("Mejorar calidad (ruido, nitidez, color, voz)", self.enh)]):
+                ttk.Checkbutton(f, text=txt, variable=var).grid(row=i // 2, column=i % 2, sticky="w", padx=8, pady=2)
+
+            f = ttk.LabelFrame(self, text=" 4. Título, nombre y música (opcional) ")
+            f.pack(fill="x", **pad)
+            self.title_v = tk.StringVar()
+            self.lower_v = tk.StringVar()
+            ttk.Label(f, text="Título animado:").grid(row=0, column=0, sticky="w", padx=6)
+            ttk.Entry(f, textvariable=self.title_v).grid(row=0, column=1, sticky="we", padx=6, pady=3)
+            ttk.Label(f, text="Barra con tu nombre:").grid(row=1, column=0, sticky="w", padx=6)
+            ttk.Entry(f, textvariable=self.lower_v).grid(row=1, column=1, sticky="we", padx=6, pady=3)
+            ttk.Label(f, text="Música de fondo:").grid(row=2, column=0, sticky="w", padx=6)
+            ttk.Entry(f, textvariable=self.music).grid(row=2, column=1, sticky="we", padx=6, pady=3)
+            ttk.Button(f, text="Elegir", command=self.pick_music).grid(row=2, column=2, padx=6)
+            f.columnconfigure(1, weight=1)
+
+            self.go = ttk.Button(self, text="CREAR VIDEO", style="Go.TButton", command=self.start)
+            self.go.pack(fill="x", padx=12, pady=8)
+            self.bar = ttk.Progressbar(self, maximum=1.0)
+            self.bar.pack(fill="x", padx=12)
+            self.status = tk.Label(self, text="", bg=BG, fg=FG)
+            self.status.pack()
+            self.logbox = tk.Text(self, height=9, bg="#1b1f2a", fg=FG, relief="flat")
+            self.logbox.pack(fill="both", expand=True, padx=12, pady=8)
+
+        def pick_src(self):
+            p = filedialog.askopenfilename(title="Elige tu video",
+                                           filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.webm"), ("Todos", "*.*")])
+            if p:
+                self.src.set(p)
+                if not self.outdir.get():
+                    self.outdir.set(str(Path(p).parent / "NatanaelXZ_salida"))
+
+        def pick_out(self):
+            p = filedialog.askdirectory(title="Carpeta de salida")
+            if p:
+                self.outdir.set(p)
+
+        def pick_music(self):
+            p = filedialog.askopenfilename(title="Música", filetypes=[("Audio", "*.mp3 *.wav *.m4a *.aac"), ("Todos", "*.*")])
+            if p:
+                self.music.set(p)
+
+        def log(self, msg):
+            self.q.put(("log", msg))
+
+        def prog(self, p, text=None):
+            self.q.put(("prog", (p, text)))
+
+        def _poll(self):
+            try:
+                while True:
+                    kind, val = self.q.get_nowait()
+                    if kind == "log":
+                        self.logbox.insert("end", val + "\n")
+                        self.logbox.see("end")
+                    elif kind == "prog":
+                        self.bar["value"] = val[0]
+                        if val[1]:
+                            self.status.config(text=val[1])
+                    elif kind == "done":
+                        self.go.config(state="normal")
+                        if val:
+                            messagebox.showinfo(APP_NAME, f"¡Listo!\n\n{val}")
+                    elif kind == "error":
+                        self.go.config(state="normal")
+                        messagebox.showerror(APP_NAME, val)
+            except queue.Empty:
+                pass
+            self.after(100, self._poll)
+
+        def start(self):
+            if not self.src.get() or not Path(self.src.get()).exists():
+                messagebox.showwarning(APP_NAME, "Primero elige un video.")
+                return
+            if not self.outdir.get():
+                self.outdir.set(str(Path(self.src.get()).parent / "NatanaelXZ_salida"))
+            cfg = dict(src=self.src.get(), outdir=self.outdir.get(), orient=self.orient.get(),
+                       model=self.model.get(), lang=self.lang.get(), style=self.style_v.get(),
+                       cut=self.cut.get(), track=self.track.get(), zoom=self.zoom.get(),
+                       sfx=self.sfx.get(), enhance=self.enh.get(), title=self.title_v.get().strip(),
+                       lower=self.lower_v.get().strip(), music=self.music.get().strip())
+            self.go.config(state="disabled")
+            self.logbox.delete("1.0", "end")
+            self.bar["value"] = 0
+
+            def work():
+                try:
+                    out = process(cfg, self.log, self.prog)
+                    self.q.put(("done", str(out)))
+                except Exception as e:  # noqa
+                    self.log(str(e))
+                    self.q.put(("error", str(e)))
+            threading.Thread(target=work, daemon=True).start()
+
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--cli" and len(sys.argv) > 2:
+        cfg = dict(src=sys.argv[2], outdir=str(Path(sys.argv[2]).parent / "NatanaelXZ_salida"),
+                   orient="vertical", model="small", lang="es", style="Viral amarillo",
+                   cut=True, track=True, zoom=True, sfx=True, enhance=True, title="", lower="", music="")
+        process(cfg, print, lambda p, t=None: print(f"  {int(p * 100)}% {t or ''}"))
+    else:
+        launch_gui()
